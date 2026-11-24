@@ -96,6 +96,7 @@ func (f *fakeAdmin) CreateDatabaseIfNotExists(context.Context, string) error    
 func (f *fakeAdmin) CreateUserIfNotExists(context.Context, string, string) error     { return nil }
 func (f *fakeAdmin) GrantRole(context.Context, string, string) error                 { return nil }
 func (f *fakeAdmin) ReloadTLS(context.Context) error                                 { return nil }
+func (f *fakeAdmin) AlterUserPassword(context.Context, string, string) error         { return nil }
 
 func scheme(t *testing.T) *runtime.Scheme {
 	t.Helper()

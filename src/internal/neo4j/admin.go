@@ -73,6 +73,11 @@ type Admin interface {
 	// node-local, so the operator must call it on a direct (non-routed) connection to each member.
 	ReloadTLS(ctx context.Context) error
 
+	// AlterUserPassword sets an existing user's password (admin password rotation, ADR-019). Both
+	// arguments go as Bolt parameters (no literal interpolation); CHANGE NOT REQUIRED so the rotated
+	// credential is immediately usable by the operator's own non-interactive session.
+	AlterUserPassword(ctx context.Context, username, password string) error
+
 	Close(ctx context.Context) error
 }
 
