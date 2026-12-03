@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# assert/tls-renewal — NEO-2-005 / BDR-006: a renewed leaf certificate is actually picked up
-# by the running pod. This is the manual `openssl x509 -serial` check, automated.
+# assert/tls-renewal — NEO-2-005 / BDR-006 / BDR-007: a renewed leaf certificate is actually
+# picked up by the running pod. With trust.reload enabled (the fixture's mode) this is a HOT
+# reload, not a roll: the leaf cert/key are whole-Secret *directory* mounts kubelet refreshes in
+# place, and the operator runs dbms.security.reloadTLS() on each member over direct Bolt so it
+# re-reads the material and serves it on new connections WITHOUT restarting (render/trust +
+# domain/formation/reload_tls.go). So the proof here is the inverse of the old subPath/roll test:
 #
-# The leaf cert/key are subPath mounts, which Kubernetes NEVER updates in place. So the mounted
-# serial can only change if the operator drives it: it stamps neo4j.com/tls-checksum on the pod
-# template from the mounted TLS bytes (render/trust/checksum.go), watches the (mountable-labelled)
-# Secret cert-manager writes (controller watches.go: mapSecretToNeo4j), and on a change re-stamps
-# the checksum, which rolls the StatefulSet. The new pod then mounts the new subPath file.
+#   delete leaf Secret -> cert-manager reissues (new serial) -> the pod serves the NEW serial on
+#   Bolt, while the StatefulSet does NOT roll (pod UID + tls-checksum annotation unchanged) and
+#   status.tlsReloadChecksum advances.
 #
-# Renewal is forced exactly as tested by hand: delete the leaf Secret. cert-manager reissues a
-# fresh certificate (new serial + key) against the same CA and re-labels the Secret via
-# secretTemplate. The assertion then proves the full chain:
-#   checksum annotation changes -> StatefulSet rolls -> mounted serial differs from the old one.
+# Serial is read from the live Bolt handshake (openssl s_client), not a mounted file path: under
+# reload the leaf is a directory mount (…/live/tls.crt), and the served cert is the user-facing
+# truth we actually care about.
 #
 # Inputs: NEO4J_CR_NAME, NEO4J_NAMESPACE, NEO4J_STS_NAME, E2E_CLUSTER_TIMEOUT
 set -euo pipefail
@@ -24,24 +25,31 @@ NEO4J_NS="${NEO4J_NAMESPACE}"
 STS="statefulset/${NEO4J_STS_NAME}"
 POD="${NEO4J_STS_NAME}-0"
 TIMEOUT_SECS="${E2E_CLUSTER_TIMEOUT:-600}"
-CERT_PATH="/var/lib/neo4j/certificates/bolt/public.crt"
 CHECKSUM_JSONPATH='{.spec.template.metadata.annotations.neo4j\.com/tls-checksum}'
 
-# openssl runs inside the pod (the neo4j image has it, unlike the runner host in general).
-mounted_serial() {
-  kubectl exec -n "${NEO4J_NS}" "${POD}" -c neo4j -- \
-    openssl x509 -in "${CERT_PATH}" -noout -serial 2>/dev/null | sed 's/^serial=//'
-}
-sts_checksum() {
-  kubectl get "${STS}" -n "${NEO4J_NS}" -o jsonpath="${CHECKSUM_JSONPATH}" 2>/dev/null || true
-}
+# This assertion only makes sense for a hot-reload cluster; fail loudly if reused without it.
+reload_enabled="$(kubectl get neo4j "${NEO4J_CR_NAME}" -n "${NEO4J_NS}" -o jsonpath='{.spec.trust.reload.enabled}' 2>/dev/null || true)"
+[[ "${reload_enabled}" == "true" ]] \
+  || die "assert/tls-renewal expects spec.trust.reload.enabled=true (hot reload); got '${reload_enabled}'"
 
-# 1. Baseline: the serial the pod is serving now, and the checksum that produced it.
-old_serial="$(mounted_serial)"
-[[ -n "${old_serial}" ]] || die "could not read a serial from ${CERT_PATH} in ${POD} — is bolt TLS mounted?"
+# Serial the pod currently serves on Bolt (new connection each call → reflects a hot reload).
+served_serial() {
+  kubectl exec -n "${NEO4J_NS}" "${POD}" -c neo4j -- \
+    sh -c 'echo | openssl s_client -connect localhost:7687 2>/dev/null | openssl x509 -noout -serial' 2>/dev/null \
+    | sed 's/^serial=//'
+}
+sts_checksum() { kubectl get "${STS}" -n "${NEO4J_NS}" -o jsonpath="${CHECKSUM_JSONPATH}" 2>/dev/null || true; }
+pod_uid()      { kubectl get pod "${POD}" -n "${NEO4J_NS}" -o jsonpath='{.metadata.uid}' 2>/dev/null || true; }
+reload_sum()   { kubectl get neo4j "${NEO4J_CR_NAME}" -n "${NEO4J_NS}" -o jsonpath='{.status.tlsReloadChecksum}' 2>/dev/null || true; }
+
+# 1. Baseline: the serial the pod serves now, plus the no-roll witnesses.
+old_serial="$(served_serial)"
+[[ -n "${old_serial}" ]] || die "could not read a served Bolt serial from ${POD} — is bolt TLS up?"
 old_checksum="$(sts_checksum)"
-[[ -n "${old_checksum}" ]] || die "pod template has no ${CHECKSUM_JSONPATH#*annotations.} annotation — operator did not stamp the TLS checksum"
-log "baseline: bolt leaf serial=${old_serial}, tls-checksum=${old_checksum}"
+old_uid="$(pod_uid)"
+old_reload="$(reload_sum)"
+[[ -n "${old_uid}" ]] || die "could not read ${POD} uid"
+log "baseline: served bolt serial=${old_serial}, pod uid=${old_uid}, tls-checksum=${old_checksum:-<none>}, tlsReloadChecksum=${old_reload:-<none>}"
 
 # 2. Resolve the Secret cert-manager writes for the bolt policy from the operator-owned
 #    Certificate (<cr>-bolt-tls), rather than hardcoding the fixture's secretName.
@@ -49,42 +57,36 @@ leaf_cert="${NEO4J_CR_NAME}-bolt-tls"
 secret="$(kubectl get certificate "${leaf_cert}" -n "${NEO4J_NS}" -o jsonpath='{.spec.secretName}' 2>/dev/null || true)"
 [[ -n "${secret}" ]] || die "could not resolve .spec.secretName from Certificate ${leaf_cert}"
 
-# 3. Force renewal: delete the Secret. cert-manager reissues a fresh leaf (new serial).
+# 3. Force renewal: delete the Secret. cert-manager reissues a fresh leaf (new serial + key).
 log "deleting bolt leaf Secret ${secret} to force a cert-manager reissue"
 kubectl delete secret "${secret}" -n "${NEO4J_NS}" --ignore-not-found
 
-# 4. The operator observes the new material and re-stamps the checksum. While the Secret is
-#    briefly absent the operator requeues (awaitIssuedSecrets) rather than rolling, so the
-#    checksum only settles to a NEW value once cert-manager has repopulated the Secret.
-log "waiting up to ${TIMEOUT_SECS}s for the operator to re-stamp neo4j.com/tls-checksum"
+# 4. The authoritative check: the pod serves a NEW serial without a restart. The operator hot-
+#    reloads once cert-manager has repopulated the Secret, so retry until the served serial moves.
+log "waiting up to ${TIMEOUT_SECS}s for ${POD} to serve a new serial via dbms.security.reloadTLS()"
+new_serial="${old_serial}"
 deadline=$((SECONDS + TIMEOUT_SECS))
-new_checksum="${old_checksum}"
 while [[ "${SECONDS}" -lt "${deadline}" ]]; do
-  new_checksum="$(sts_checksum)"
-  [[ -n "${new_checksum}" && "${new_checksum}" != "${old_checksum}" ]] && break
+  cur="$(served_serial)"
+  [[ -n "${cur}" && "${cur}" != "${old_serial}" ]] && { new_serial="${cur}"; break; }
   sleep 5
 done
-[[ -n "${new_checksum}" && "${new_checksum}" != "${old_checksum}" ]] \
-  || die "tls-checksum did not change within ${TIMEOUT_SECS}s (still ${old_checksum}) — operator did not react to the reissue"
-log "tls-checksum changed: ${old_checksum} -> ${new_checksum}"
-
-# 5. The checksum change is a rolling update; wait for it to land on every member.
-log "waiting for the StatefulSet ${NEO4J_STS_NAME} to finish rolling"
-kubectl rollout status "${STS}" -n "${NEO4J_NS}" --timeout="${TIMEOUT_SECS}s" \
-  || die "StatefulSet ${NEO4J_STS_NAME} did not finish rolling within ${TIMEOUT_SECS}s after renewal"
-
-# 6. The authoritative check: the pod now serves a different serial from the same CA. Retried,
-#    since exec on a just-restarted pod-0 can race container readiness.
-log "confirming ${POD} serves a new certificate serial"
-new_serial=""
-deadline=$((SECONDS + 120))
-while [[ "${SECONDS}" -lt "${deadline}" ]]; do
-  new_serial="$(mounted_serial)"
-  [[ -n "${new_serial}" ]] && break
-  sleep 5
-done
-[[ -n "${new_serial}" ]] || die "could not read a serial from ${CERT_PATH} in ${POD} after the roll"
 [[ "${new_serial}" != "${old_serial}" ]] \
-  || die "mounted serial unchanged (${old_serial}) after renewal — the pod is still serving the old certificate"
+  || die "served serial unchanged (${old_serial}) within ${TIMEOUT_SECS}s — operator did not hot-reload the reissued leaf"
+log "served serial changed: ${old_serial} -> ${new_serial}"
 
-log "certificate renewed and picked up: mounted serial ${old_serial} -> ${new_serial} (NEO-2-005 / BDR-006)"
+# 5. And it must have been HOT: no roll. The pod was never recreated (same uid) and the operator
+#    never stamped a new restart checksum (same tls-checksum). This is the whole point of BDR-007.
+new_uid="$(pod_uid)"
+[[ "${new_uid}" == "${old_uid}" ]] \
+  || die "${POD} was recreated (uid ${old_uid} -> ${new_uid}) — the leaf renewal rolled the pod instead of hot-reloading"
+new_checksum="$(sts_checksum)"
+[[ "${new_checksum}" == "${old_checksum}" ]] \
+  || die "tls-checksum changed (${old_checksum} -> ${new_checksum}) — a renewal must not re-stamp the restart checksum under trust.reload"
+
+# 6. Operator-side corroboration: it recorded driving the new material onto every member.
+new_reload="$(reload_sum)"
+[[ -n "${new_reload}" && "${new_reload}" != "${old_reload}" ]] \
+  || log "WARN: status.tlsReloadChecksum did not advance (${old_reload:-<none>} -> ${new_reload:-<none>}); served serial moved so reload happened, but the status write did not land"
+
+log "leaf renewed and HOT-reloaded: served serial ${old_serial} -> ${new_serial}, no roll (uid + tls-checksum unchanged), tlsReloadChecksum=${new_reload:-<none>} (NEO-2-005 / BDR-007)"
