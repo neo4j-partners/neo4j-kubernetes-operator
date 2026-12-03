@@ -84,6 +84,6 @@ spec:
       insecureSkipVerify: true
   selector:
     matchLabels:
-      {{- include "neo4j-operator.selectorLabels" . | nindent 4 }}
+      {{- include "neo4j-operator.selectorLabels" . | nindent 6 }}
 {{- end }}
 {{- end }}
