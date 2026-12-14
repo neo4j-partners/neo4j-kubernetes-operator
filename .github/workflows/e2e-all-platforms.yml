@@ -16,10 +16,10 @@ run-name: >-
 # The managed clusters live here rather than in CI because each run creates and
 # destroys one, so this is scheduled daily instead of gating pull requests.
 on:
-  schedule:
+  # schedule:
     # 05:00 UTC — 07:00 in Paris on summer time, 06:00 on winter time.
     # GitHub cron has no timezone support, so the hour shifts with DST.
-    - cron: "0 5 * * *"
+    # - cron: "0 5 * * *"
   # Every list holds concrete versions and every default is the newest of them. There is no
   # `latest` that resolves itself at run time: a nightly failure has to be reproducible on the
   # same version weeks later, and holding the list still is what makes the default both current
