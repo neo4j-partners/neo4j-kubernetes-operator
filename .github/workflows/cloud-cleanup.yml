@@ -16,9 +16,9 @@ name: Cloud cleanup
 # schedule and workflow_dispatch only register from the default branch, so this file must be on
 # main before it can be scheduled or triggered from the Actions tab.
 on:
-  schedule:
+  #schedule:
     # 09:00 UTC — four hours after e2e-all-platforms starts, by which point it has finished.
-    - cron: "0 9 * * *"
+    #- cron: "0 9 * * *"
   workflow_dispatch:
     inputs:
       force:
