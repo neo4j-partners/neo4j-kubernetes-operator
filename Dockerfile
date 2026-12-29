@@ -6,7 +6,7 @@
 # buildx per platform in the release matrix; both default so a plain `docker build` still works.
 # Pinned by manifest-list digest (NEO-008): the tag is a human hint, the digest is authoritative and
 # keeps multi-arch buildx working. Bump tag+digest together (Renovate/Dependabot digest-pinning).
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine@sha256:ae52b5bc6ed045a9ed26ab03dc19327a802a9cc9aa8b27ed57f5c6b60579b0bb AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS builder
 WORKDIR /workspace
 COPY go.mod go.sum ./
 RUN go mod download
