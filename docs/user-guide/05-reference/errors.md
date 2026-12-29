@@ -180,7 +180,7 @@ listener toggles not already refused by CEL (`server.backup.enabled`,
 
 ## DatabaseTopologyResized
 
-A scale-in is the one occasion where the operator rewrites a database topology: a database cannot
+A scale-in is the one occasion where the operator rewrites a topology you may have set: a database cannot
 keep asking for five primaries on a pool that now holds three, and Neo4j refuses to release the
 servers while it does. So the operator runs `ALTER DATABASE ... SET TOPOLOGY` first — on topologies
 you may have set yourself. That rewrite is deliberate, but never silent, so each one produces an

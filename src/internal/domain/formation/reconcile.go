@@ -326,6 +326,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, neo4j *neo4jv1.Neo4j) shared
 		log.Info("creation defaults not applied, will retry", "err", err.Error())
 		return shared.Requeue(requeueAfter)
 	}
+	if err := r.spreadDefaultDatabase(ctx, admin, neo4j); err != nil {
+		log.Info("default database not spread over the secondary pools, will retry", "err", err.Error())
+		return shared.Requeue(requeueAfter)
+	}
 	return shared.Done()
 }
 
@@ -688,6 +692,42 @@ func (r *Reconciler) applyDefaultAllocation(ctx context.Context, admin intneo4j.
 	}
 	ctrllog.FromContext(ctx).V(1).Info("default allocation numbers applied",
 		"primaries", primaries, "secondaries", poolS)
+	return nil
+}
+
+// spreadDefaultDatabase gives the default database the secondaries of the pools the CR declares.
+// Neo4j creates it while the primaries bootstrap, before any secondary is enabled, so it comes up
+// with none whatever initial.dbms.default_secondaries_count says and the pools host only system.
+//
+// First formation only: status.version stays empty until the CR has been Ready once, and from then
+// on the topology belongs to its owner (TOPO-006). It only fills in a missing count, so repeating it
+// before that is a no-op.
+// ponytail: a CR recreated over retained PVCs also starts with an empty status.version, so a default
+// database its owner had set to 0 secondaries is spread again. Compare SHOW DATABASES creationTime
+// with the CR's creationTimestamp if that ever matters.
+func (r *Reconciler) spreadDefaultDatabase(ctx context.Context, admin intneo4j.Admin, neo4j *neo4jv1.Neo4j) error {
+	_, secondaries := hostingCapacity(neo4j)
+	if neo4j.Status.Version != "" || secondaries == 0 {
+		return nil
+	}
+	name := "neo4j"
+	if c := neo4j.Spec.Config; c != nil && c.Neo4j["initial.dbms.default_database"] != "" {
+		name = c.Neo4j["initial.dbms.default_database"]
+	}
+	dbs, err := admin.ShowDatabaseTopologies(ctx)
+	if err != nil {
+		return err
+	}
+	for _, db := range dbs {
+		if !strings.EqualFold(db.Name, name) || db.RequestedPrimaries < 1 || db.RequestedSecondaries > 0 {
+			continue
+		}
+		if err := admin.SetDatabaseTopology(ctx, db.Name, db.RequestedPrimaries, secondaries); err != nil {
+			return fmt.Errorf("ALTER DATABASE %s SET TOPOLOGY: %w", db.Name, err)
+		}
+		ctrllog.FromContext(ctx).Info("default database spread over the secondary pools",
+			"database", db.Name, "primaries", db.RequestedPrimaries, "secondaries", secondaries)
+	}
 	return nil
 }
 

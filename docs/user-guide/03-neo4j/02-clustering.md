@@ -155,6 +155,12 @@ exception is a scale-in, described under [Scaling members](#scaling-members). Ed
 changes what the databases you create *next* get, and applies to a running cluster — the operator
 carries the new value to Neo4j itself.
 
+Secondary pools follow the same idea. When the cluster first forms, the operator gives the default
+database one secondary per analytics and read member, so those pools serve it from the start. This
+happens once: a pool you add or grow later does not widen existing databases, so run `ALTER DATABASE`
+yourself, for example `ALTER DATABASE neo4j SET TOPOLOGY 3 PRIMARIES 2 SECONDARIES`. Clusters created
+with v1.2.0 or earlier need the same command, since their default database has no secondaries.
+
 Check what you actually got:
 
 ```bash

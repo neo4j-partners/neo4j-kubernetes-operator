@@ -22,6 +22,8 @@ export NEO4J_POOL=primary
 # member adds a server to SHOW SERVERS, and assert/cluster-formed takes it as a floor.
 export CLUSTER_EXPECTED_MEMBERS=1
 export CLUSTER_EXPECTED_DB_PRIMARIES=1
+# The read member must host the default database too, not just system (issue #114).
+export CLUSTER_EXPECTED_DB_SECONDARIES=1
 
 # Resize targets. SECONDARY_SCALE_POOL being set is what turns assert/cluster-scale-secondary on —
 # it is a no-op for every other case of the suite.

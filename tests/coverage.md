@@ -54,6 +54,7 @@ Legend: `[x]` implemented & asserted · `[ ]` not covered yet.
 - [x] Members created as pool StatefulSets (`<cr>-primary-N`) — NEO-2-002-CSZ-01
 - [x] Cluster forms (`SHOW SERVERS`: Enabled + Available) — AC-NEO-CLUSTER-002
 - [x] Default database allocated on `topology.defaultPrimariesCount` primaries (`SHOW DATABASES`: requested = current)
+- [x] Default database given one secondary per secondary-pool member at first formation, so a read pool hosts it and not just `system` — issue #114 (case `scale-secondary`)
 - [x] `defaultPrimariesCount` omitted → the documented default of 1 primary, on a 3-primary cluster
 - [x] `defaultPrimariesCount` is a creation default, not a constraint: a database created wider than the field keeps its topology across reconcile passes, with no `DatabaseTopologyResized` Event — TOPO-006
 - [x] Default database reachable via `neo4j://` from members that do not host it (direct `bolt://` may be refused)

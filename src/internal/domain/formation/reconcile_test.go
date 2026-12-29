@@ -504,6 +504,7 @@ func findEvent(recorder *record.FakeRecorder, reason string) string {
 // the DBMS creation defaults instead of ALTER DATABASE (TOPO-006).
 func TestReconcileLeavesTopologyAloneWhenPoolsAreWider(t *testing.T) {
 	neo4j := testClusterCR(3)
+	neo4j.Status.Version = neo4j.Spec.Version // has been Ready: the topology belongs to its owner
 	neo4j.Spec.Topology.DefaultPrimariesCount = ptr(int32(3))
 	neo4j.Spec.Topology.Secondaries = &neo4jv1.SecondariesSpec{
 		Analytics: &neo4jv1.SecondaryPoolSpec{Members: 1},
@@ -554,6 +555,83 @@ func TestReconcileLeavesTopologyAloneWhenPoolsAreWider(t *testing.T) {
 	// The intent is not lost, it moved to where it belongs: the next CREATE DATABASE.
 	if admin.defaultAlloc == nil || *admin.defaultAlloc != [2]int64{3, 2} {
 		t.Errorf("creation defaults = %v, want 3 primaries / 2 secondaries", admin.defaultAlloc)
+	}
+}
+
+// Neo4j creates the default database before any secondary is enabled, so it comes up with none
+// whatever initial.dbms.default_secondaries_count says. The first formation gives it the pools the
+// CR declares; afterwards, or when it already has secondaries, it is left alone (issue #114).
+func TestReconcileSpreadsDefaultDatabaseOnFirstFormation(t *testing.T) {
+	standard := func(name string, p, s int64) intneo4j.DatabaseTopology {
+		return intneo4j.DatabaseTopology{
+			Name: name, Type: "standard", HasTopology: true,
+			RequestedPrimaries: p, RequestedSecondaries: s,
+			CurrentPrimaries: p, CurrentSecondaries: s,
+		}
+	}
+	cases := []struct {
+		name          string
+		status        string // status.version, empty until the CR has first been Ready
+		config        map[string]string
+		noSecondaries bool
+		dbs           []intneo4j.DatabaseTopology
+		want          []int64 // requested secondaries, by index in dbs
+	}{
+		{name: "first formation", dbs: []intneo4j.DatabaseTopology{standard("neo4j", 3, 0)}, want: []int64{2}},
+		{name: "already been ready", status: "2026.05.0", dbs: []intneo4j.DatabaseTopology{standard("neo4j", 3, 0)}, want: []int64{0}},
+		{name: "secondaries already set", dbs: []intneo4j.DatabaseTopology{standard("neo4j", 3, 1)}, want: []int64{1}},
+		{name: "no secondary pool", noSecondaries: true, dbs: []intneo4j.DatabaseTopology{standard("neo4j", 3, 0)}, want: []int64{0}},
+		{
+			name:   "renamed default database",
+			config: map[string]string{"initial.dbms.default_database": "Orders"},
+			dbs:    []intneo4j.DatabaseTopology{standard("neo4j", 3, 0), standard("orders", 3, 0)},
+			want:   []int64{0, 2},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			neo4j := testClusterCR(3)
+			neo4j.Status.Version = tc.status
+			neo4j.Spec.Config = &neo4jv1.ConfigSpec{Neo4j: tc.config}
+			scheme := runtime.NewScheme()
+			_ = neo4jv1.AddToScheme(scheme)
+			_ = appsv1.AddToScheme(scheme)
+			sts := func(name string, replicas int32) *appsv1.StatefulSet {
+				return &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}, Spec: appsv1.StatefulSetSpec{Replicas: &replicas}}
+			}
+			b := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&neo4jv1.Neo4j{}).WithObjects(sts("prod-primary", 3))
+			admin := &fakeAdmin{
+				servers: []intneo4j.Server{
+					{Name: "s0", Address: "prod-primary-0.default.svc.cluster.local:7687", State: "Enabled"},
+					{Name: "s1", Address: "prod-primary-1.default.svc.cluster.local:7687", State: "Enabled"},
+					{Name: "s2", Address: "prod-primary-2.default.svc.cluster.local:7687", State: "Enabled"},
+				},
+				dbs: tc.dbs,
+			}
+			if !tc.noSecondaries {
+				neo4j.Spec.Topology.Secondaries = &neo4jv1.SecondariesSpec{
+					Analytics: &neo4jv1.SecondaryPoolSpec{Members: 1},
+					Read:      &neo4jv1.SecondaryPoolSpec{Members: 1},
+				}
+				b = b.WithObjects(sts("prod-analytics", 1), sts("prod-read", 1))
+				admin.servers = append(admin.servers,
+					intneo4j.Server{Name: "a0", Address: "prod-analytics-0.default.svc.cluster.local:7687", State: "Enabled"},
+					intneo4j.Server{Name: "r0", Address: "prod-read-0.default.svc.cluster.local:7687", State: "Enabled"})
+			}
+			r := &Reconciler{
+				Client:  b.WithObjects(neo4j.DeepCopy()).Build(),
+				Connect: func(context.Context, *neo4jv1.Neo4j) (intneo4j.Admin, error) { return admin, nil },
+			}
+
+			if out := r.Reconcile(t.Context(), neo4j); out.Err != nil {
+				t.Fatal(out.Err)
+			}
+			for i, want := range tc.want {
+				if db := admin.dbs[i]; db.RequestedPrimaries != 3 || db.RequestedSecondaries != want {
+					t.Errorf("%s = %d primaries / %d secondaries, want 3 / %d", db.Name, db.RequestedPrimaries, db.RequestedSecondaries, want)
+				}
+			}
+		})
 	}
 }
 
